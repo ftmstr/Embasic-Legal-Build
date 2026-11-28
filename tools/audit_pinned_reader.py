@@ -3,6 +3,7 @@ independently of the supplied DB. Pins are not signatures or legal approval."""
 import argparse,json,sys,sqlite3
 from audit_candidate_reader import snapshot,read_article,Denied
 PINS={
+ "TUR107":{"sha256":"0f5725cb94f710a96216abf4663f75a6a28c2142d365930b017a1580f4199b7a","artifact":15283644352,"run":46197873149,"head":"b0a7c51b54944e9811d2db801414fd02515df4c4"},
  "TUR106":{"sha256":"46341bec916ab79e9d0d50b70271c20e875f78ce6062edd704d97d79f2493ec6","artifact":15283657907,"run":46196829753,"head":"0719f29f12d39009561f73e0936e6b76301cee7a"},
  "TUR105":{"sha256":"7b54e71c49524a924546caab984abaf32247c27f771e7ea6b27c790c9783d3af","artifact":15284195156,"run":46196022978,"head":"667b08e45c0fa17385214cdcb1888e0aa614d9a4"},
  "TUR104":{"sha256":"84f644277bb0f947cbf5867a5b4fe7d3ab3218f621d09bdd58d75434e4b09711","artifact":15282444667,"run":46194934839,"head":"4e135c232a07b085e358f1f6df3b7602b8b5a9d0"},
