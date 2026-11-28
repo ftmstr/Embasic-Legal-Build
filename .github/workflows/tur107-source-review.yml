@@ -1,0 +1,127 @@
+name: TUR107 source repair candidate NOT RELEASE
+on:
+  push:
+    branches: ['audit/tur035-nuget-byte-parity']
+    paths: ['.github/workflows/tur107-source-review.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: '15022263838'
+          run-id: '45618167694'
+          github-token: ${{ github.token }}
+          path: source44
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: '15283657907'
+          run-id: '46196829753'
+          github-token: ${{ github.token }}
+          path: prior106
+      - name: Source reconciliation and SQLite repair
+        run: |
+          command -v pdftotext || (sudo apt-get update && sudo apt-get install -y poppler-utils)
+          cat > /tmp/tur107_repair.py <<'PY'
+          import pathlib as P,hashlib as H,json as J,sqlite3 as S,shutil,subprocess,unicodedata as U,sys,re
+          base,pdf,out=map(P.Path,sys.argv[1:4]);out.mkdir(exist_ok=True,parents=True)
+          sha=lambda p:H.sha256(p.read_bytes()).hexdigest();hs=lambda s:H.sha256(s.encode()).hexdigest();norm=lambda s:''.join(U.normalize('NFC',s).split())
+          checks=[]
+          def ck(n,v):
+              assert v,n
+              assert n not in {c['case'] for c in checks},n
+              checks.append({'case':n,'pass':True})
+          inputs={n:sha(base/n) for n in ('grammar-repaired.sqlite','reader-candidate.sqlite')}
+          ck('pdf_exact',sha(pdf)=='e66404cf48ef79bf83bb425df04f98f4063a77fbdee99bcdf4a1d8f2f905f35d')
+          ck('grammar_exact',inputs['grammar-repaired.sqlite']=='5eb2b1e29e20f00025b3525483877f1b3a5817360cccc681385f36cff05bc8f6')
+          ck('reader_exact',inputs['reader-candidate.sqlite']=='46341bec916ab79e9d0d50b70271c20e875f78ce6062edd704d97d79f2493ec6')
+          for n in inputs:shutil.copyfile(base/n,out/n)
+          oldjson={}
+          for f in sorted(base.glob('*.json')):
+              n='tur106-'+f.name if f.name in ('boundary-review.json','result.json') else f.name
+              assert not (out/n).exists();shutil.copyfile(f,out/n);oldjson[n]=sha(f)
+          ck('76_previous_json',len(oldjson)==76)
+          g=S.connect(out/'grammar-repaired.sqlite');r=S.connect(out/'reader-candidate.sqlite');g.execute('pragma foreign_keys=on');r.execute('pragma foreign_keys=on')
+          pages={p:norm(subprocess.check_output(['pdftotext','-f',str(p),'-l',str(p),'-layout',str(pdf),'-']).decode()) for p in (17,18,19)}
+          source=lambda p,o:g.execute('select raw,body,classification,spans from line where law=1632 and page=? and ordinal=?',(p,o)).fetchone()
+          for p in pages:
+              for (o,) in g.execute('select ordinal from line where law=1632 and page=?',(p,)):ck(f'pdf_line_{p}_{o}',norm(source(p,o)[0]) in pages[p])
+          ids={n:f'1632:normal:{n}' for n in (63,64)}
+          restored={};roles=[];marks=[];removed=[];holds={}
+          expected={63:[(17,o) for o in range(10,33)]+[(18,0),(18,1)],64:[(18,o) for o in range(4,29)]}
+          wrong={63:[(18,2)],64:[]}
+          markmap={63:[(17,10,'1 -',None),(17,27,'2 -',None)],64:[(18,o,k,None) for o,k in [(5,'1 -'),(12,'2 -'),(18,'3 -'),(27,'4 -')]]}
+          rolemap={63:[(17,o,'FOOTNOTE') for o in range(33,39)],64:[(18,2,'TITLE'),(18,3,'TITLE')]+[(18,o,'FOOTNOTE') for o in range(34,38)]}
+          for n in ids:
+              a=ids[n];ck(f'm{n}_header',g.execute('select header_page,header_ordinal from article where id=?',(a,)).fetchone()==expected[n][0]);rows=g.execute('select page,ordinal,body from membership where article_id=? order by page,ordinal',(a,)).fetchall()
+              ck(f'm{n}_prior_coordinates',[(p,o) for p,o,b in rows]==expected[n]+wrong[n]);ck(f'm{n}_prior_hold',r.execute('select status from article_index where id=?',(a,)).fetchone()==('WITHHELD_REVIEW',) and not r.execute('select 1 from reader_line where article_id=?',(a,)).fetchone() and not r.execute('select 1 from reader_annotation where article_id=?',(a,)).fetchone())
+              for p,o in wrong[n]:
+                  ck(f'wrong_title_{p}_{o}',(p,o)==(18,2) and not g.execute('select 1 from source_boundary_repair where law=1632 and page=? and ordinal=?',(p,o)).fetchone());g.execute('delete from membership where article_id=? and law=1632 and page=? and ordinal=?',(a,p,o))
+              rows=g.execute('select page,ordinal,body from membership where article_id=? order by page,ordinal',(a,)).fetchall();ck(f'm{n}_body_coordinates',[(p,o) for p,o,b in rows]==expected[n]);ck(f'm{n}_ordered',all(norm(' '.join(source(p,o)[0] for p,o,b in rows if p==pg)) in pages[pg] for pg in {p for p,o,b in rows}))
+              for p,o,b in rows:
+                  raw,clean,kind,_=source(p,o);ck(f'm{n}_body_{p}_{o}',b==(re.sub(r'^Madde '+str(n)+r'\s*–\s*','',clean) if kind=='ARTICLE_HEADER' else clean))
+              detected=[(p,o,re.match(r'^([A-ZÇĞİÖŞÜ]\s*[:)]|\d+\s*-)',b).group(1)) for p,o,b in rows if re.match(r'^([A-ZÇĞİÖŞÜ]\s*[:)]|\d+\s*-)',b)]
+              ck(f'm{n}_literal_count',detected==[(p,o,k) for p,o,k,_ in markmap[n]])
+              for p,o,k,par in markmap[n]:
+                  ck(f'free_marker_{p}_{o}',not g.execute('select 1 from node where article_id=? and page=? and ordinal=?',(a,p,o)).fetchone() and not g.execute('select 1 from grammar_overlay where law=1632 and page=? and ordinal=?',(p,o)).fetchone());nid=f'{a}/literal@{p}:{o}';parent=a if par is None else par;g.execute('insert into node values(?,?,?,?,?,?,?,?)',(nid,a,parent,'literal_marker_candidate',k,p,o,'REVIEW_REQUIRED'));g.execute('insert into grammar_overlay values(?,?,?,?,?,?,?,?,?)',(1632,p,o,None,nid,parent,'literal_marker_candidate','REVIEW_REQUIRED','TUR107 source sequence candidate only; no legal number'));marks.append([a,p,o,k,parent])
+              for p,o,k in rolemap[n]:
+                  raw,clean,kind,_=source(p,o);ck(f'role_free_{p}_{o}',(kind=='FOOTNOTE_CANDIDATE' if k=='FOOTNOTE' else kind=='HEADING_CANDIDATE' or (p,o)==(18,2)) and not g.execute('select 1 from membership where law=1632 and page=? and ordinal=?',(p,o)).fetchone() and not g.execute('select 1 from source_boundary_repair where law=1632 and page=? and ordinal=?',(p,o)).fetchone());g.execute('insert into source_boundary_repair values(?,?,?,?,?,?)',(1632,p,o,a,k,hs(raw)));roles.append([a,p,o,k,raw,hs(raw)]);r.execute('insert into reader_annotation values(?,?,?,?,?,?)',(a,k,p,o,raw,hs(raw)))
+              r.execute('update article_index set status=?,reason=? where id=?',('CANDIDATE_UNVERIFIED','SOURCE_BOUNDARY_REVIEW_ONLY',a));r.executemany('insert into reader_line values(?,?,?,?,?)',[(a,1632,p,o,b) for p,o,b in rows]);restored[a]=rows
+          # Preserve existing clause nodes; record source-only candidate parent edges separately.
+          clause_edges=[]
+          for o,label in [(14,'a'),(17,'b'),(18,'c'),(20,'d')]:
+              nid=f'1632:normal:63/b:{label}'
+              ck('legacy_clause_'+label,g.execute('select parent,kind,label,page,ordinal,status from node where id=?',(nid,)).fetchone()==('1632:normal:63','clause',label,17,o,'CANDIDATE') and source(17,o)[1].startswith(label+')'))
+              clause_edges.append({'legacy_node_id':nid,'candidate_parent':'1632:normal:63/literal@17:10','page':17,'ordinal':o,'status':'REVIEW_REQUIRED','automatic_effect':False,'legacy_nodes_authoritative':False})
+          ck('m63_no_separate_title',g.execute("select role,article_id from source_boundary_repair where law=1632 and page=17 and ordinal=9").fetchone()==('CHAPTER_HEADING',None))
+          for p,o,mark in [(17,13,'17'),(17,14,'18'),(18,3,'19')]:
+              raw,clean,kind,spans=source(p,o);ck('superscript_'+mark,any(s['text'].strip()==mark and s['flags']&1 for s in J.loads(spans)) and norm(''.join(s['text'] for s in J.loads(spans) if not s['flags']&1))==norm(clean))
+          ck('m63_refs','6217/4' in source(17,10)[0] and '7179' in source(17,10)[0] and '24 üncü' in source(17,11)[0] and '23 üncü' in source(17,12)[0] and '4257/1' in source(17,27)[0])
+          ck('m63_notes','7281 sayılı' in source(17,33)[0] and '6318 sayılı' in source(17,37)[0])
+          ck('m64_refs','4257/1' in source(18,4)[0] and '1076' in source(18,5)[0] and '65 inci' in source(18,22)[0] and '63 üncü' in source(18,25)[0] and '13 ve 15' in source(18,27)[0] and '7179' in source(18,34)[0])
+          for n,p,o,num in [(65,18,29,10),(66,19,6,14)]:
+              a=f'1632:normal:{n}';ck(f'm{n}_new_hold',source(p,o)[2]=='HEADING_CANDIDATE' and r.execute('select status from article_index where id=?',(a,)).fetchone()==('CANDIDATE_UNVERIFIED',) and not r.execute('select 1 from reader_annotation where article_id=?',(a,)).fetchone() and not g.execute('select 1 from source_boundary_repair where article_id=?',(a,)).fetchone());rr=r.execute('select page,ordinal,body from reader_line where article_id=? order by page,ordinal',(a,)).fetchall();ck(f'm{n}_prior_body',len(rr)==num);removed.extend([[a,p1,o1,b] for p1,o1,b in rr]);holds[a]={'reason':'TUR107_MISSING_TITLE_SOURCE_BOUNDARY','title_coords':[[p,o]],'removed_reader_rows':len(rr)};r.execute('delete from reader_line where article_id=?',(a,));r.execute('update article_index set status=?,reason=? where id=?',('WITHHELD_REVIEW','TUR107_MISSING_TITLE_SOURCE_BOUNDARY',a))
+          ck('historical_literal_coords',all([(x['page'],x['ordinal']) for x in J.loads((base/'tur087-boundary-review.json').read_bytes())['early_holds'][a]]==[(p,o) for p,o,k,par in markmap[n]] for n,a in ids.items()))
+          ck('delta_counts',len(marks)==6 and sum(map(len,restored.values()))==50 and len(roles)==12 and sum(map(len,wrong.values()))==1 and len(removed)==24 and len(clause_edges)==4)
+          r.execute("update metadata set value='TUR107' where key='projection_revision'");g.commit();r.commit();diffs={}
+          for db,fn,expect in [(g,'grammar-repaired.sqlite',{'node':(6,0),'grammar_overlay':(6,0),'source_boundary_repair':(12,0),'membership':(0,1)}),(r,'reader-candidate.sqlite',{'article_index':(4,4),'reader_line':(50,24),'reader_annotation':(12,0),'metadata':(1,1)})]:
+              ck(fn+'_integrity',db.execute('pragma integrity_check').fetchone()==('ok',) and not db.execute('pragma foreign_key_check').fetchall());db.execute('attach database ? as prior',(str(base/fn),));diff={}
+              for (t,) in db.execute("select name from main.sqlite_master where type='table'").fetchall():
+                  d=tuple(db.execute(f'select count(*) from (select * from {a}."{t}" except select * from {b}."{t}")').fetchone()[0] for a,b in [('main','prior'),('prior','main')]);ck(fn+'_'+t+'_except',d==expect.get(t,(0,0)));diff[t]=d
+              diffs[fn]=diff;db.execute('detach database prior')
+          ck('counts',r.execute("select count(*) from article_index where status='CANDIDATE_UNVERIFIED'").fetchone()==(1497,) and r.execute("select count(*) from article_index where status='WITHHELD_REVIEW'").fetchone()==(11,) and r.execute('select count(*) from reader_line').fetchone()==(18338,) and r.execute('select count(*) from reader_annotation').fetchone()==(308,) and g.execute('select count(*) from source_boundary_repair').fetchone()==(276,))
+          ck('annex_exclusion',g.execute("select count(*) from line where law=1632 and classification='ANNEX_REVIEW'").fetchone()==(219,) and not g.execute("select 1 from membership join line using(law,page,ordinal) where law=1632 and classification='ANNEX_REVIEW'").fetchone())
+          ck('previous_json_exact',all(sha(out/n)==h for n,h in oldjson.items()));ck('inputs_unchanged',all(sha(base/n)==h for n,h in inputs.items()))
+          review={'restored':restored,'roles':roles,'literal_markers':marks,'new_holds':holds,'removed_reader_rows':removed,'removed_membership':wrong,'m63_clause_candidate_edges':clause_edges,'m63_common_intro':[[17,10],[17,13]],'m63_common_result':[[17,23],[17,26]],'m63_separate_result':[[17,27],[18,1]],'m64_unmarked_provision':[[18,25],[18,26]],'footnote_anchors':{'17':[17,13],'18':[17,14],'19':[18,3]},'sql_except':diffs,'prior_json_sha256':oldjson,'legal_paragraph_number':None,'automatic_effect':False,'legacy_nodes_authoritative':False,'status':'REVIEW_REQUIRED','promotion_allowed':False};(out/'boundary-review.json').write_text(J.dumps(review,ensure_ascii=False,indent=2));res={'checks':checks,'status':'TUR107_CANDIDATE_ONLY','promotion_allowed':False,'production':'NO-GO','reader_sha256':sha(out/'reader-candidate.sqlite'),'grammar_sha256':sha(out/'grammar-repaired.sqlite'),'new_snapshot_pinned':False};(out/'result.json').write_text(J.dumps(res,ensure_ascii=False,indent=2));print(len(checks),res['reader_sha256'],res['grammar_sha256'])
+          PY
+          python /tmp/tur107_repair.py "$(dirname "$(find prior106 -name grammar-repaired.sqlite -print -quit)")" "$(find source44 -name u15.pdf -print -quit)" tur107-evidence
+          python - <<'PY'
+          import sys,pathlib as P,hashlib as H,json as J
+          sys.path.insert(0,'tools')
+          import audit_candidate_reader as cr
+          sha=lambda p:H.sha256(p.read_bytes()).hexdigest()
+          out=P.Path('tur107-evidence');p=out/'reader-candidate.sqlite'
+          r=J.loads((out/'result.json').read_bytes())
+          for file in [next(P.Path('prior106').rglob('reader-candidate.sqlite')),p]:
+              db=cr.snapshot(file,sha(file))
+              for n in (63,64,65,66):
+                  try:cr.read_article(db,f'1632:normal:{n}');raise AssertionError(n)
+                  except cr.Denied as e:assert str(e)=='REVISION_ARTICLE_QUARANTINED'
+                  r['checks'].append({'case':f'{file.parent.name}_m{n}_hold','pass':True})
+              db.close()
+          assert len({x['case'] for x in r['checks']})==len(r['checks'])
+          (out/'result.json').write_text(J.dumps(r,ensure_ascii=False,indent=2))
+          print('PASS',len(r['checks']))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TUR107-Candidate-NOT-RELEASE
+          path: tur107-evidence/
+          if-no-files-found: error
